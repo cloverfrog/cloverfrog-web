@@ -1,73 +1,18 @@
 import asyncio
-import json
-import os
 import unittest
-from dataclasses import replace
 from datetime import datetime, timezone
 
 import httpx
-import uvicorn
 from starlette.testclient import TestClient
 
-from .main import MAX_BODY, create_app
-from .pocketbase import PocketBase, Settings, StorageError
-from .scratchpad import PATH, Scratchpad
-
-OWNER = 'a' * 15
-ID = 'b' * 15
-SETTINGS = Settings('http://localhost', 'test', 'test', OWNER, 't' * 32)
-HEADERS = {'Authorization': 'Bearer ' + SETTINGS.token, 'Accept': 'application/json, text/event-stream'}
-NOW = '2026-12-30 12:00:00.000Z'
+from ..main import create_app
+from ..modules.scratchpad.check import check
+from ..modules.scratchpad.service import Scratchpad
+from ..pocketbase import PocketBase, StorageError
+from .memory import HEADERS, ID, NOW, OWNER, SETTINGS, MemoryStore
 
 
-class MemoryStore:
-    def __init__(self):
-        self.rows = {}
-        self.next_id = 1
-        self.user = OWNER
-        self.fail = False
-        self.logins = 0
-
-    async def __call__(self, request):
-        path = request.url.path
-        if self.fail:
-            raise httpx.ConnectError('private upstream details')
-        if path == '/api/collections/users/auth-with-password':
-            self.logins += 1
-            return httpx.Response(200, json={'token': 'session', 'record': {
-                'id': self.user, 'collectionName': 'users'}})
-        if request.headers.get('authorization') != 'session':
-            return httpx.Response(401)
-        data = json.loads(request.content or b'{}')
-        now = datetime.now(timezone.utc).isoformat()
-        if path == PATH:
-            if request.method == 'GET':
-                page = int(request.url.params['page'])
-                size = int(request.url.params['perPage'])
-                rows = [r for r in self.rows.values() if r['owner'] == OWNER]
-                return httpx.Response(200, json={
-                    'items': rows[(page-1)*size:page*size], 'page': page, 'perPage': size,
-                    'totalItems': len(rows), 'totalPages': (len(rows)+size-1)//size,
-                })
-            id = str(self.next_id).zfill(15)
-            self.next_id += 1
-            self.rows[id] = dict(data, id=id, created=now, updated=now)
-        else:
-            id = path.removeprefix(PATH + '/')
-            if id not in self.rows:
-                return httpx.Response(404)
-            if request.method == 'DELETE':
-                del self.rows[id]
-                return httpx.Response(204)
-            if request.method == 'PATCH':
-                self.rows[id].update(data, updated=now)
-        # 故意允许按 ID 返回其他用户的记录，验证应用层也会拒绝。
-        result = httpx.Response(200, json=self.rows[id])
-        await asyncio.sleep(0)
-        return result
-
-
-class ServerTests(unittest.TestCase):
+class ScratchpadToolTests(unittest.TestCase):
     def setUp(self):
         self.store = MemoryStore()
         app = create_app(SETTINGS, httpx.MockTransport(self.store))
@@ -84,11 +29,6 @@ class ServerTests(unittest.TestCase):
         result = self.rpc('tools/call', name='scratchpad_' + action, arguments=args)
         self.assertEqual(result['isError'], error, str(result)[:200])
         return result['content'][0]['text'] if error else result['structuredContent']
-
-    def test_auth_and_size(self):
-        for auth in ('', 'Bearer incorrect'):
-            self.assertEqual(self.client.post('/mcp', headers={'Authorization': auth}).status_code, 401)
-        self.assertEqual(self.client.post('/mcp', headers=HEADERS, content=b'x'*(MAX_BODY+1)).status_code, 413)
 
     def test_tools(self):
         self.assertEqual(len(self.rpc('tools/list')['tools']), 6)
@@ -144,6 +84,15 @@ class StorageTests(unittest.IsolatedAsyncioTestCase):
         await self.pad.page()
         self.assertEqual(self.store.logins, 2)
 
+    async def test_read_only_check(self):
+        self.store.rows[ID] = dict(id=ID, owner=OWNER, updated='2000-01-01 00:00:00Z')
+        transport = httpx.MockTransport(self.store)
+        self.assertEqual(await check(SETTINGS, transport), 1)
+        self.assertIn(ID, self.store.rows)
+        self.store.user = 'personal'
+        with self.assertRaises(StorageError):
+            await check(SETTINGS, transport)
+
     async def test_append(self):
         record = await self.pad.call('scratchpad_create', {'title': '', 'content': ''})
         await asyncio.gather(*(self.pad.call('scratchpad_append', {
@@ -159,12 +108,3 @@ class StorageTests(unittest.IsolatedAsyncioTestCase):
         self.store.rows[ID] = dict(id=ID, owner='personal', updated='2020-01-01 00:00:00Z')
         await self.pad.clean(datetime(2026, 12, 30, 12, tzinfo=timezone.utc))
         self.assertEqual(set(self.store.rows), {ID, 'c'*15, 'd'*15, 'e'*15})
-
-
-if __name__ == '__main__':
-    # 单独的离线联调入口，绝不回退到真实存储。
-    token = os.environ.get('MCP_DEV_TOKEN', '')
-    if len(token) < 32 or not token.isascii():
-        raise SystemExit('请先设置随机 MCP_DEV_TOKEN')
-    app = create_app(replace(SETTINGS, token=token), httpx.MockTransport(MemoryStore()))
-    uvicorn.run(app, host='127.0.0.1', port=8766, access_log=False)

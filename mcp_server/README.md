@@ -1,53 +1,56 @@
-# AI Scratchpad MCP
+# MCP 聚合服务
 
-独立 Python 服务，通过单个 Streamable HTTP 端点 `/mcp` 提供 AI 临时草稿。只支持本机开发，使用独立 Bearer 凭据，不读取网站 Cookie。所有持有该凭据的客户端共享一个 AI 账号，均可读写和删除全部 AI 草稿。
+独立 Python 进程，所有业务工具共用 Streamable HTTP 端点 /mcp。请求体上限 2 MiB，包含 JSON 和协议开销。
 
-## 本地 Codex 联调
+- main.py 组装模块和共享 HTTP 客户端，管理服务生命周期。
+- [auth/](auth/README.md) 负责客户端认证，config.py 加载环境变量。
+- pocketbase.py 使用普通用户登录并校验身份，统一处理存储请求。
+- registry.py 负责工具发现、校验、分发和重名检测。
+- modules/ 按业务组织，见 [Scratchpad](modules/scratchpad/README.md)。
+- tests/ 包含公共服务和业务测试、离线演示入口。
 
-在仓库根目录使用 Python 3.11+ 和 PowerShell。以下命令使用临时 Codex 配置目录，测试结束后关闭该终端即可恢复日常环境。临时目录只用于本次联调，单独登录的 Codex 客户端可能需要重新认证。
+接入模块时，在模块内定义带业务前缀的工具和异步处理函数，通过 registry.include(tools, handler) 注册。handler 接收工具名和已校验参数，返回字典。模块的 register 返回异步生命周期上下文，在 main.py 的 modules 中显式组装。模块自行管理后台任务，模块之间不互相导入。
 
-```powershell
+## 配置
+
+以下命令在仓库根目录执行，使用 PowerShell、uv、Python 3.11+。已有虚拟环境时跳过第一行。
+
+~~~powershell
 uv venv mcp_server/.venv
 uv pip install --python mcp_server/.venv -r mcp_server/requirements.txt
-$env:MCP_DEV_TOKEN = python -c "import secrets; print(secrets.token_urlsafe(32))"
-$env:CODEX_HOME = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
-codex mcp add localpad --url http://127.0.0.1:8766/mcp --bearer-token-env-var MCP_DEV_TOKEN
-$server = Start-Process mcp_server/.venv/Scripts/python.exe -ArgumentList '-m','mcp_server.test_server' -WindowStyle Hidden -PassThru
-try { codex } finally { Stop-Process -Id $server.Id }
-```
+if (!(Test-Path mcp_server/.env)) { Copy-Item mcp_server/.env.example mcp_server/.env }
+~~~
 
-需要安装 uv 和 Codex CLI。已有虚拟环境时跳过第一行。如已按[本地联调说明](../README.md#本地联调)启动 Caddy，可把注册地址改成 `http://127.0.0.1:8080/mcp`。测试入口使用内存模拟 PocketBase，重启即清空，仅用于工具联调，不验证真实集合规则和排序。
-
-建议让 Codex 创建标题为“联调”的草稿，写入“一”，改标题，追加“二”，按 ID 读取并确认正文为“一二”，删除后再次列出。不要使用真实私人内容。
-
-## 使用真实存储
-
-复制 `.env.example` 到本目录的 `.env`，设置下表变量，进程环境优先。停止模拟服务，改用 `mcp_server/.venv/Scripts/python -m mcp_server.main`。Codex 进程需要单独继承相同的 MCP_DEV_TOKEN，其他凭据仅提供给服务进程。
+先按[认证说明](auth/README.md)生成并填写 MCP_DEV_TOKEN。配置保存在 mcp_server/.env，进程环境变量优先。不要提交凭据。真实存储启用前先完成[账号准备与只读检查](modules/scratchpad/README.md#真实-pocketbase-接入)。
 
 | 变量 | 用途 |
 | --- | --- |
-| MCP_DEV_TOKEN | 至少 32 位随机 URL 安全字符，用于本机 Bearer 认证 |
+| MCP_DEV_TOKEN | 至少 32 位随机字母、数字、下划线或短横线，用于本机 Bearer 认证 |
 | MCP_PB_URL | PocketBase 根地址，仅回环地址允许 HTTP |
 | MCP_PB_IDENTITY、MCP_PB_PASSWORD | 独立 AI 普通用户的邮箱与密码 |
 | MCP_PB_USER_ID | 该用户的 15 位记录 ID，登录结果不匹配时拒绝操作 |
 
-按[集合字段及权限规则](../backend/modules/scratchpad/README.md#草稿-scratchpads)准备专用账号及存储。禁止使用个人或管理员账号。服务启动即清理，之后每小时检查一次，仅删除该 AI 账号下 updated 已满 72 小时的草稿，删除前重新读取。读取不续期，时间无效时跳过，失败后下轮重试。服务停机期间不清理。
+## 启动与联调
 
-## 工具与限制
+每次只启动一个进程。真实存储使用以下命令，前台运行，Ctrl+C 停止。
 
-| 工具 | 参数与结果 |
-| --- | --- |
-| scratchpad_list | page 从 1 开始，per_page 默认 20、最多 100，按更新时间倒序返回分页摘要 |
-| scratchpad_create | title 和 content 必填，返回摘要和 ID |
-| scratchpad_read | id，返回含正文的草稿 |
-| scratchpad_update | id，title 和 content 至少一项，替换指定字段，返回摘要 |
-| scratchpad_append | id 和非空 content，原样追加，返回摘要 |
-| scratchpad_delete | id，永久删除，返回 deleted ID |
+~~~powershell
+mcp_server/.venv/Scripts/python -m mcp_server.main
+~~~
 
-请求体最多 2 MiB，包含 JSON 和协议开销。只运行一个进程、一个 worker，AI 账号只通过该实例写入。所有写操作和过期删除串行执行，追加在锁内读取最新内容再写回。整段替换以最后一次写入为准。锁无法协调其他实例或直接写入 PocketBase 的客户端。写入超时时先读取核对，重复追加可能造成重复内容。
+离线演示可改用以下命令。只使用内存模拟存储，重启清空，不验证真实集合权限或排序。
+
+~~~powershell
+mcp_server/.venv/Scripts/python -m mcp_server.tests.demo
+~~~
+
+按[客户端认证说明](auth/README.md)在另一个终端接入 Codex。直连地址为 http://127.0.0.1:8766/mcp，也可启动[本地 Caddy](../README.md#本地联调)使用 http://127.0.0.1:8080/mcp。
 
 ## 验证和部署边界
 
-运行 `mcp_server/.venv/Scripts/python -m unittest mcp_server.test_server -v` 和 `caddy validate --config Caddyfile`。真实联调还需使用两个独立测试账号验证列表隔离、跨账号 ID 读取和写入被拒绝，以及过期清理不会影响其他账号。
+~~~powershell
+mcp_server/.venv/Scripts/python -m unittest discover -s mcp_server/tests -t . -v
+caddy validate --config Caddyfile
+~~~
 
 当前仅允许本机 Host，Caddy 也仅转发回环来源的 /mcp。公网接入前需单独验证 ChatGPT 的 OAuth 发现、授权、令牌校验与写入确认，配置允许的域名及来源，再由 HTTPS Caddy 转发至 127.0.0.1:8766。保留单进程和独立受限环境文件，不要直接公开开发端点。
